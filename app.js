@@ -18,6 +18,122 @@ const ADMIN_PASSWORD = '6532885';
 const ADMIN_SESSION_KEY = 'wasl_admin_v1';
 const SESSION_MS = 12 * 60 * 60 * 1000;
 
+/* ============================================================
+   طبقة Supabase (قاعدة البيانات المشتركة عبر الأجهزة)
+   - تُفعَّل فقط عند ملء url/anonKey في config.js
+   - عند غياب الإعداد يبقى الوضع المحلي (localStorage) كما هو
+   ============================================================ */
+const SUPABASE_CFG = window.WASL_SUPABASE || {};
+const SUPABASE_URL = String(SUPABASE_CFG.url || '').trim().replace(/\/+$/, '');
+const SUPABASE_ANON_KEY = String(SUPABASE_CFG.anonKey || '').trim();
+const SUPABASE_ADMIN_EMAIL = String(SUPABASE_CFG.adminEmail || 'hanan@wasl.app').trim().toLowerCase();
+const REMOTE_ENABLED = !!(SUPABASE_URL && SUPABASE_ANON_KEY);
+const ADMIN_TOKEN_KEY = 'wasl_admin_token_v1';
+let adminUsersCache = null;
+
+function sbHeaders(token){
+  return {
+    'apikey': SUPABASE_ANON_KEY,
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${token || SUPABASE_ANON_KEY}`,
+  };
+}
+function getAdminTokenData(){
+  try { return JSON.parse(sessionStorage.getItem(ADMIN_TOKEN_KEY) || 'null'); } catch { return null; }
+}
+function getAdminToken(){ return getAdminTokenData()?.access_token || null; }
+function setAdminTokenData(data){
+  try { sessionStorage.setItem(ADMIN_TOKEN_KEY, JSON.stringify(data)); } catch {}
+}
+function clearAdminToken(){
+  try { sessionStorage.removeItem(ADMIN_TOKEN_KEY); } catch {}
+}
+async function sbTokenRequest(body, grantType){
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=${grantType}`, {
+    method: 'POST',
+    headers: {'apikey': SUPABASE_ANON_KEY, 'Content-Type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw Object.assign(new Error('sb_auth_failed'), {status: res.status});
+  const data = await res.json();
+  setAdminTokenData(data);
+  return data;
+}
+async function sbSignIn(email, password){
+  return sbTokenRequest({email, password}, 'password');
+}
+async function sbRefreshToken(){
+  const saved = getAdminTokenData();
+  if (!saved?.refresh_token) return null;
+  try {
+    const data = await sbTokenRequest({refresh_token: saved.refresh_token}, 'refresh_token');
+    return data.access_token;
+  } catch { return null; }
+}
+async function sbInsertRegistration(user){
+  const row = {
+    account_name: user.name,
+    account_email: user.email,
+    student: user.student,
+    guardian: user.guardian,
+    provider: user.provider || 'نموذج التسجيل',
+  };
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/registrations`, {
+    method: 'POST',
+    headers: {...sbHeaders(), 'Prefer': 'return=minimal'},
+    body: JSON.stringify(row),
+  });
+  if (!res.ok) throw Object.assign(new Error('sb_insert_failed'), {status: res.status});
+  const data = await res.json().catch(() => []);
+  return Array.isArray(data) ? (data[0] || null) : data;
+}
+function mapRemoteRow(r){
+  return {
+    id: r.id,
+    remoteId: r.id,
+    name: r.account_name || r.guardian?.name || '',
+    email: r.account_email || r.guardian?.email || '',
+    provider: r.provider || 'نموذج التسجيل',
+    student: r.student || null,
+    guardian: r.guardian || null,
+    createdAt: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
+  };
+}
+async function sbFetchRegistrations(){
+  let token = getAdminToken() || (await sbRefreshToken());
+  if (!token) throw new Error('sb_no_token');
+  const url = `${SUPABASE_URL}/rest/v1/registrations?select=*&order=created_at.asc`;
+  let res = await fetch(url, {headers: sbHeaders(token)});
+  if (res.status === 401){
+    token = await sbRefreshToken();
+    if (token) res = await fetch(url, {headers: sbHeaders(token)});
+  }
+  if (!res.ok) throw Object.assign(new Error('sb_fetch_failed'), {status: res.status});
+  const rows = await res.json();
+  return (Array.isArray(rows) ? rows : []).map(mapRemoteRow);
+}
+async function sbDeleteRegistration(remoteId){
+  const token = getAdminToken() || (await sbRefreshToken());
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/registrations?id=eq.${encodeURIComponent(remoteId)}`, {
+    method: 'DELETE',
+    headers: sbHeaders(token),
+  });
+  if (!res.ok) throw Object.assign(new Error('sb_delete_failed'), {status: res.status});
+}
+async function loadAdminUsers(){
+  if (!REMOTE_ENABLED) return getUsers();
+  try {
+    adminUsersCache = await sbFetchRegistrations();
+  } catch {
+    adminUsersCache = adminUsersCache || [];
+    showToast('تعذّر تحميل البيانات من قاعدة البيانات. تحقق من الاتصال ثم أعد فتح لوحة الإدارة.', 'error');
+  }
+  return adminUsersCache;
+}
+function adminSourceUsers(){
+  return REMOTE_ENABLED ? (adminUsersCache || []) : getUsers();
+}
+
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
@@ -255,8 +371,8 @@ $('#registerForm').addEventListener('submit', async e => {
   if (!isEmail(guardian.email)) mark('guaEmail', 'errGuaEmail', 'أدخل بريدًا إلكترونيًا صحيحًا لولي الأمر مثل name@example.com.');
   else if (findUser(guardian.email)) mark('guaEmail', 'errGuaEmail', 'يوجد حساب مرتبط بهذا البريد في هذا الجهاز. استخدم بريدًا آخر.');
   if (!isSaudiPhone(guardian.phone)) mark('guaPhone', 'errGuaPhone', 'رقم الجوال يجب أن يبدأ بـ 05 ويتكون من 10 أرقام — تحقق ثم أعد الكتابة.');
-  if (guardian.phone2 && !isSaudiPhone(guardian.phone2)) mark('guaPhone2', 'errGuaPhone2', 'رقم الجوال الآخر يجب أن يبدأ بـ 05 ويتكون من 10 أرقام، أو اترك الحقل فارغًا.');
-  else if (guardian.phone2 && guardian.phone2 === guardian.phone) mark('guaPhone2', 'errGuaPhone2', 'رقم الجوال الآخر يجب أن يختلف عن الرقم الأول.');
+  if (guardian.phone2 && !isSaudiPhone(guardian.phone2)) mark('guaPhone2', 'errGuaPhone2', 'رقم جوال الأم يجب أن يبدأ بـ 05 ويتكون من 10 أرقام، أو اترك الحقل فارغًا.');
+  else if (guardian.phone2 && guardian.phone2 === guardian.phone) mark('guaPhone2', 'errGuaPhone2', 'رقم جوال الأم يجب أن يختلف عن رقم جوال ولي الأمر.');
 
 
   if (!$('#agreeTerms').checked){
@@ -273,8 +389,28 @@ $('#registerForm').addEventListener('submit', async e => {
   }
 
   setLoading(btn, true, 'جارٍ تسجيل البيانات…');
-  await delay(620);
   const user = await createUser({name: guardian.name, email: guardian.email, password: null, provider: 'نموذج التسجيل', details: {student, guardian}});
+  if (REMOTE_ENABLED){
+    try {
+      const remoteRow = await sbInsertRegistration(user);
+      if (remoteRow?.id) user.remoteId = remoteRow.id;
+    } catch (err) {
+      saveUsers(getUsers().filter(u => u.id !== user.id));
+      setLoading(btn, false);
+      if (err.status === 409){
+        setFieldError('guaEmail', 'errGuaEmail', 'هذا البريد مسجل مسبقًا في قاعدة البيانات. استخدم بريدًا آخر.');
+        showAlert('registerAlert', 'registerAlertTitle', 'registerAlertText',
+          'البريد مسجل مسبقًا', 'يوجد تسجيل مرتبط بهذا البريد الإلكتروني. عدّل البريد ثم اضغط «تسجيل البيانات» مرة أخرى.');
+        document.getElementById('guaEmail')?.focus();
+      } else {
+        showAlert('registerAlert', 'registerAlertTitle', 'registerAlertText',
+          'تعذّر إرسال البيانات', 'حدث خطأ أثناء الاتصال بقاعدة البيانات. لم تُحفظ بياناتك — تحقق من الاتصال ثم حاول مرة أخرى.');
+      }
+      return;
+    }
+  } else {
+    await delay(620);
+  }
   setLoading(btn, false);
   setSession(user, false);
   e.target.reset();
@@ -295,6 +431,8 @@ let currentUser = null;
 
 function enterDashboard(user){
   currentUser = user;
+  const delBtn = $('#deleteBtn');
+  if (delBtn) delBtn.hidden = REMOTE_ENABLED;
   const session = getSession();
   $('#authView').hidden = true;
   $('#adminGateView').hidden = true;
@@ -363,6 +501,11 @@ $('#deleteCancelBtn').addEventListener('click', () => {
 });
 $('#deleteConfirmBtn').addEventListener('click', () => {
   if (!currentUser) return;
+  if (REMOTE_ENABLED){
+    $('#deleteConfirmBox').hidden = true;
+    showToast('لطلب حذف بياناتك نهائيًا تواصل مع إدارة المدرسة — الحذف يتم من لوحة الإدارة فقط.', 'info');
+    return;
+  }
   const email = currentUser.email;
   saveUsers(getUsers().filter(u => u.id !== currentUser.id));
   clearAttempts(email);
@@ -385,7 +528,10 @@ setInterval(() => {
    ============================================================ */
 let adminReturnTo = 'auth';
 function isAdmin(){
-  try { return !!sessionStorage.getItem(ADMIN_SESSION_KEY); } catch { return false; }
+  try {
+    if (REMOTE_ENABLED) return !!sessionStorage.getItem(ADMIN_SESSION_KEY) && !!getAdminToken();
+    return !!sessionStorage.getItem(ADMIN_SESSION_KEY);
+  } catch { return false; }
 }
 function showOnlyView(selector){
   ['#authView', '#adminGateView', '#adminView', '#dashboardView'].forEach(id => {
@@ -394,9 +540,10 @@ function showOnlyView(selector){
   });
   window.scrollTo({top: 0});
 }
-function openAdmin(){
+async function openAdmin(){
   adminReturnTo = !$('#dashboardView').hidden ? 'dashboard' : 'auth';
   if (isAdmin()){
+    await loadAdminUsers();
     renderAdmin();
     showOnlyView('#adminView');
     document.title = 'وَصْل | لوحة الإدارة';
@@ -444,11 +591,22 @@ $('#adminForm')?.addEventListener('submit', async e => {
   if (!pw){ setFieldError('adminPassword', 'errAdminPassword', 'أدخل كلمة مرور الإدارة.'); valid = false; }
   if (!valid) return;
   setLoading(btn, true, 'جارٍ التحقق…');
-  await delay(520);
+  let ok = false;
+  try {
+    if (REMOTE_ENABLED){
+      if (username !== ADMIN_USERNAME) throw new Error('sb_bad_username');
+      await sbSignIn(SUPABASE_ADMIN_EMAIL, pw);
+      ok = true;
+    } else {
+      await delay(520);
+      ok = (username === ADMIN_USERNAME && pw === ADMIN_PASSWORD);
+    }
+  } catch { ok = false; }
   setLoading(btn, false);
-  if (username === ADMIN_USERNAME && pw === ADMIN_PASSWORD){
+  if (ok){
     try { sessionStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify({username, at: Date.now()})); } catch {}
     e.target.reset();
+    await loadAdminUsers();
     renderAdmin();
     showOnlyView('#adminView');
     document.title = 'وَصْل | لوحة الإدارة';
@@ -463,6 +621,8 @@ $('#adminForm')?.addEventListener('submit', async e => {
 
 $('#adminLogoutBtn')?.addEventListener('click', () => {
   try { sessionStorage.removeItem(ADMIN_SESSION_KEY); } catch {}
+  clearAdminToken();
+  adminUsersCache = null;
   showOnlyView('#authView');
   document.title = 'وَصْل | نموذج تحديث وتسجيل بيانات الطالب';
   showToast('تم تسجيل الخروج من لوحة الإدارة.', 'success');
@@ -478,7 +638,7 @@ function adminCell(text, cls){
 function renderAdmin(){
   const tbody = $('#adminTbody');
   if (!tbody) return;
-  const users = getUsers().slice().sort((a, b) => b.createdAt - a.createdAt);
+  const users = adminSourceUsers().slice().sort((a, b) => b.createdAt - a.createdAt);
   const todayStr = new Date().toDateString();
   $('#statTotal').textContent = String(users.length);
   $('#statComplete').textContent = String(users.filter(u => u.student && u.guardian).length);
@@ -505,7 +665,7 @@ function renderAdmin(){
     del.type = 'button';
     del.className = 'btn-danger-ghost btn-sm';
     del.textContent = 'حذف';
-    del.addEventListener('click', () => {
+    del.addEventListener('click', async () => {
       if (!del.dataset.confirm){
         del.dataset.confirm = '1';
         del.textContent = 'تأكيد الحذف؟';
@@ -513,10 +673,20 @@ function renderAdmin(){
         setTimeout(() => { if (del.isConnected){ delete del.dataset.confirm; del.textContent = 'حذف'; del.classList.remove('confirming'); } }, 3500);
         return;
       }
-      saveUsers(getUsers().filter(x => x.id !== u.id));
+      if (REMOTE_ENABLED && u.remoteId){
+        try {
+          await sbDeleteRegistration(u.remoteId);
+          adminUsersCache = (adminUsersCache || []).filter(x => x.id !== u.id);
+        } catch {
+          showToast('تعذّر حذف السجل من قاعدة البيانات. تحقق من الاتصال ثم حاول مرة أخرى.', 'error');
+          return;
+        }
+      } else {
+        saveUsers(getUsers().filter(x => x.id !== u.id));
+      }
       if (currentUser && currentUser.id === u.id){ currentUser = null; clearSession(); }
       renderAdmin();
-      showToast('تم حذف السجل نهائيًا من هذا الجهاز.', 'success');
+      showToast(REMOTE_ENABLED ? 'تم حذف السجل نهائيًا من قاعدة البيانات.' : 'تم حذف السجل نهائيًا من هذا الجهاز.', 'success');
     });
     actionTd.appendChild(del);
     tr.appendChild(actionTd);
@@ -530,12 +700,16 @@ function renderAdmin(){
     td.className = 'empty-cell';
     td.textContent = q
       ? 'لا توجد نتائج مطابقة لبحثك. جرّب كلمة أخرى أو امسح البحث.'
-      : 'لا يوجد أي مسجلين بعد — ستظهر السجلات هنا فور إرسال النموذج من هذا الجهاز.';
+      : (REMOTE_ENABLED
+          ? 'لا يوجد أي مسجلين بعد — ستظهر السجلات هنا فور إرسال النموذج من أي جهاز.'
+          : 'لا يوجد أي مسجلين بعد — ستظهر السجلات هنا فور إرسال النموذج من هذا الجهاز.');
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
 
-  $('#adminCountText').textContent = `عرض ${filtered.length} من أصل ${users.length} سجل مسجل في هذا الجهاز.`;
+  $('#adminCountText').textContent = REMOTE_ENABLED
+    ? `عرض ${filtered.length} من أصل ${users.length} سجل في قاعدة البيانات.`
+    : `عرض ${filtered.length} من أصل ${users.length} سجل مسجل في هذا الجهاز.`;
   const noData = !users.length;
   if ($('#exportBtn')) $('#exportBtn').disabled = noData;
   if ($('#exportCsvBtn')) $('#exportCsvBtn').disabled = noData;
@@ -545,13 +719,13 @@ $('#adminSearch')?.addEventListener('input', renderAdmin);
 /* ---------- تصدير البيانات ---------- */
 const EXPORT_HEADERS = ['اسم ولي الأمر (الحساب)', 'بريد ولي الأمر (الحساب)', 'تاريخ التسجيل', 'طريقة التسجيل',
   'اسم الطالب', 'رقم هوية الطالبة', 'تاريخ ميلاد الطالب', 'الصف',
-  'اسم ولي الأمر', 'رقم هوية ولي الأمر', 'تاريخ ميلاد ولي الأمر', 'البريد الإلكتروني لولي الأمر', 'رقم الجوال', 'رقم جوال آخر'];
+  'اسم ولي الأمر', 'رقم هوية ولي الأمر', 'تاريخ ميلاد ولي الأمر', 'البريد الإلكتروني لولي الأمر', 'رقم الجوال', 'رقم جوال الأم'];
 function fmtExportDate(ts){
   const d = new Date(ts), pad = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 function exportRows(){
-  return getUsers().slice().sort((a, b) => a.createdAt - b.createdAt).map(u => [
+  return adminSourceUsers().slice().sort((a, b) => a.createdAt - b.createdAt).map(u => [
     u.guardian?.name || u.name || '', u.guardian?.email || u.email || '', fmtExportDate(u.createdAt), u.provider || '',
     u.student?.name || '', u.student?.id || '', u.student?.dob || '', u.student?.grade || '',
     u.guardian?.name || '', u.guardian?.id || '', u.guardian?.dob || '', u.guardian?.email || '', u.guardian?.phone || '', u.guardian?.phone2 || '',
